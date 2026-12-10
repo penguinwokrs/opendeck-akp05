@@ -14,7 +14,10 @@ use mirajazz::{
     state::DeviceStateUpdate,
     types::{ImageFormat, ImageMirroring, ImageMode, ImageRotation},
 };
-use openaction::{device_plugin, global_events::SetImageEvent};
+use openaction::{
+    device_plugin,
+    global_events::{SetImageEvent, SetImagesEvent},
+};
 use tokio::time::{interval, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -259,6 +262,27 @@ fn map_position(mut position: u8, is_encoder: bool) -> Result<u8, MirajazzError>
     Ok(position)
 }
 
+fn decode_jpeg_data_url(image: &str) -> Result<Option<DynamicImage>, MirajazzError> {
+    let Ok(url) = DataUrl::process(image) else {
+        log::error!("Invalid data URL");
+        return Ok(None);
+    };
+    let Ok((body, _fragment)) = url.decode_to_vec() else {
+        log::error!("Failed to decode data URL body");
+        return Ok(None);
+    };
+
+    if url.mime_type().subtype != "jpeg" {
+        log::error!("Incorrect mime type: {}", url.mime_type());
+        return Ok(None);
+    }
+
+    Ok(Some(load_from_memory_with_format(
+        body.as_slice(),
+        image::ImageFormat::Jpeg,
+    )?))
+}
+
 /// Handles different combinations of "set image" event, including clearing the specific buttons and whole device
 pub async fn handle_set_image(
     device: &Device,
@@ -274,18 +298,9 @@ pub async fn handle_set_image(
             let dial = position;
             let position = map_position(position, is_encoder)?;
 
-            // OpenDeck sends image as a data url, so parse it using a library
-            let url = DataUrl::process(image.as_str()).unwrap(); // Isn't expected to fail, so unwrap it is
-            let (body, _fragment) = url.decode_to_vec().unwrap(); // Same here
-
-            // Allow only image/jpeg mime for now
-            if url.mime_type().subtype != "jpeg" {
-                log::error!("Incorrect mime type: {}", url.mime_type());
-
-                return Ok(()); // Not a fatal error, enough to just log it
-            }
-
-            let image = load_from_memory_with_format(body.as_slice(), image::ImageFormat::Jpeg)?;
+            let Some(image) = decode_jpeg_data_url(image.as_str())? else {
+                return Ok(());
+            };
 
             if let Some(strip) = encoder_strip {
                 return strip.set_dial(device, dial, Some(image)).await;
@@ -326,6 +341,74 @@ pub async fn handle_set_image(
     Ok(())
 }
 
+/// Applies a full-frame batch of image updates, coalescing all encoder updates into a single
+/// strip transfer and flushing key updates once at the end.
+pub async fn handle_set_images(
+    device: &Device,
+    evt: SetImagesEvent,
+    strip: Option<&StripCanvas>,
+) -> Result<(), MirajazzError> {
+    let kind = Kind::from_vid_pid(device.vid, device.pid).unwrap();
+    let mut keys_dirty = false;
+    let mut strip_dirty = false;
+
+    for item in evt.images {
+        let is_encoder = item.controller.as_deref() == Some("Encoder");
+        let encoder_strip = strip.filter(|_| is_encoder);
+        match (item.position, item.image) {
+            (Some(position), Some(image)) => {
+                let dial = position;
+                let mapped = map_position(position, is_encoder)?;
+                let Some(decoded) = decode_jpeg_data_url(image.as_str())? else {
+                    continue;
+                };
+                if let Some(strip) = encoder_strip {
+                    strip.stage_dial(dial, Some(decoded))?;
+                    strip_dirty = true;
+                    continue;
+                }
+                let format = if is_encoder {
+                    kind.touch_image_format()
+                } else {
+                    kind.image_format()
+                };
+                let prepared = if is_encoder {
+                    fit_into(decoded, format.size, FilterType::Nearest)
+                } else {
+                    decoded
+                };
+                device.set_button_image(mapped, format, prepared).await?;
+                keys_dirty = true;
+            }
+            (Some(position), None) => {
+                if let Some(strip) = encoder_strip {
+                    strip.stage_dial(position, None)?;
+                    strip_dirty = true;
+                    continue;
+                }
+                let mapped = map_position(position, is_encoder)?;
+                device.clear_button_image(mapped).await?;
+                keys_dirty = true;
+            }
+            (None, None) => {
+                clear_display(device, strip).await?;
+                keys_dirty = false;
+                strip_dirty = false;
+            }
+            _ => {}
+        }
+    }
+
+    if strip_dirty && let Some(strip) = strip {
+        strip.flush_strip(device).await?;
+    }
+    if keys_dirty {
+        device.flush().await?;
+    }
+
+    Ok(())
+}
+
 /// One continuous strip canvas per connection, with a quarter for each dial.
 pub struct StripCanvas {
     mode: FullStrip,
@@ -343,7 +426,7 @@ impl StripCanvas {
         }
     }
 
-    fn update(&self, dial: u8, image: Option<DynamicImage>) -> Result<DynamicImage, MirajazzError> {
+    fn stage_dial(&self, dial: u8, image: Option<DynamicImage>) -> Result<(), MirajazzError> {
         let dial = usize::from(dial);
         if dial >= ENCODER_COUNT {
             log::error!("Invalid dial position {dial}");
@@ -365,16 +448,21 @@ impl StripCanvas {
         };
         let mut pixels = self.pixels.lock().unwrap();
         image::imageops::replace(&mut *pixels, &tile, (dial * width) as i64, 0);
-        Ok(DynamicImage::ImageRgb8(pixels.clone()))
+        Ok(())
     }
 
-    async fn set_dial(
-        &self,
-        device: &Device,
-        dial: u8,
-        image: Option<DynamicImage>,
-    ) -> Result<(), MirajazzError> {
-        let image = self.update(dial, image)?;
+    fn snapshot(&self) -> DynamicImage {
+        DynamicImage::ImageRgb8(self.pixels.lock().unwrap().clone())
+    }
+
+    #[cfg(test)]
+    fn update(&self, dial: u8, image: Option<DynamicImage>) -> Result<DynamicImage, MirajazzError> {
+        self.stage_dial(dial, image)?;
+        Ok(self.snapshot())
+    }
+
+    async fn flush_strip(&self, device: &Device) -> Result<(), MirajazzError> {
+        let image = self.snapshot();
         match self.mode {
             FullStrip::ImageSlot(index) => {
                 device
@@ -384,6 +472,16 @@ impl StripCanvas {
             }
             FullStrip::Bgpic | FullStrip::PanelBgpic(_) => send_strip_bgpic(device, image).await,
         }
+    }
+
+    async fn set_dial(
+        &self,
+        device: &Device,
+        dial: u8,
+        image: Option<DynamicImage>,
+    ) -> Result<(), MirajazzError> {
+        self.stage_dial(dial, image)?;
+        self.flush_strip(device).await
     }
 }
 
@@ -610,5 +708,29 @@ mod tests {
             .unwrap()
             .into_rgb8();
         assert_eq!(frame.view(0, 15, 200, 100).to_image(), image);
+    }
+
+    #[test]
+    fn staging_all_four_dials_coalesces_into_single_800x160_frame() {
+        let strip = StripCanvas::new(FullStrip::PanelBgpic(160), false);
+        let colors = [
+            Rgb([255, 0, 0]),
+            Rgb([0, 255, 0]),
+            Rgb([0, 0, 255]),
+            Rgb([255, 255, 0]),
+        ];
+        for (dial, color) in colors.iter().enumerate() {
+            let tile = RgbImage::from_pixel(200, 160, *color);
+            strip
+                .stage_dial(dial as u8, Some(DynamicImage::ImageRgb8(tile)))
+                .unwrap();
+        }
+        let frame = strip.snapshot().into_rgb8();
+        assert_eq!(frame.dimensions(), (800, 160));
+        for (dial, expected) in colors.iter().enumerate() {
+            let x = (dial as u32) * 200;
+            assert_eq!(frame.get_pixel(x, 0), expected);
+            assert_eq!(frame.get_pixel(x + 199, 159), expected);
+        }
     }
 }

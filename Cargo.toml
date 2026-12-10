@@ -21,3 +21,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["full"] }
 toml = "1.1.8"
+
+# Temporary patch pointing at fork until OpenActionAPI/rust batch-frame-transport PR is released.
+[patch.crates-io]
+openaction = { git = "https://github.com/penguinwokrs/rust.git", branch = "feat/batch-frame-transport" }
