@@ -292,10 +292,11 @@ pub async fn handle_set_image(
     device: &Device,
     evt: SetImageEvent,
     strip: Option<&StripCanvas>,
+    hw_bg_active: &AtomicBool,
 ) -> Result<(), MirajazzError> {
     let is_encoder = evt.controller.as_deref() == Some("Encoder");
     let kind = Kind::from_vid_pid(device.vid, device.pid).unwrap();
-    let encoder_strip = strip.filter(|_| is_encoder);
+    let encoder_strip = strip.filter(|_| is_encoder && !hw_bg_active.load(Ordering::Relaxed));
     match (evt.position, evt.image) {
         (Some(position), Some(image)) => {
             log::debug!("Setting image for button {}", position);
@@ -337,6 +338,9 @@ pub async fn handle_set_image(
             device.flush().await?;
         }
         (None, None) => {
+            if hw_bg_active.swap(false, Ordering::Relaxed) {
+                clear_hw_background(device, &kind).await?;
+            }
             clear_display(device, strip).await?;
         }
         _ => {}
@@ -351,6 +355,7 @@ pub async fn handle_set_images(
     device: &Device,
     evt: SetImagesEvent,
     strip: Option<&StripCanvas>,
+    hw_bg_active: &AtomicBool,
 ) -> Result<(), MirajazzError> {
     let kind = Kind::from_vid_pid(device.vid, device.pid).unwrap();
     let mut keys_dirty = false;
@@ -358,7 +363,7 @@ pub async fn handle_set_images(
 
     for item in evt.images {
         let is_encoder = item.controller.as_deref() == Some("Encoder");
-        let encoder_strip = strip.filter(|_| is_encoder);
+        let encoder_strip = strip.filter(|_| is_encoder && !hw_bg_active.load(Ordering::Relaxed));
         match (item.position, item.image) {
             (Some(position), Some(image)) => {
                 let dial = position;
@@ -395,6 +400,9 @@ pub async fn handle_set_images(
                 keys_dirty = true;
             }
             (None, None) => {
+                if hw_bg_active.swap(false, Ordering::Relaxed) {
+                    clear_hw_background(device, &kind).await?;
+                }
                 clear_display(device, strip).await?;
                 keys_dirty = false;
                 strip_dirty = false;
@@ -502,7 +510,7 @@ pub async fn handle_set_images_binary(
             (None, BinaryImageFormat::None) => {
                 let was_hw_bg = hw_bg_active.swap(false, Ordering::Relaxed);
                 if was_hw_bg {
-                    clear_hw_background(device).await?;
+                    clear_hw_background(device, &kind).await?;
                 } else {
                     clear_display(device, strip).await?;
                 }
@@ -515,7 +523,15 @@ pub async fn handle_set_images_binary(
     }
 
     if let Some(bg_jpeg) = pending_bg_jpeg {
-        send_bgpic_raw(device, &bg_jpeg, (0, 0, 800, 480), 0, !keys_dirty).await?;
+        let canvas = layout::device_layout(&kind).canvas;
+        send_bgpic_raw(
+            device,
+            &bg_jpeg,
+            (0, 0, canvas.width, canvas.height),
+            0,
+            !keys_dirty,
+        )
+        .await?;
     } else if strip_dirty && let Some(strip) = strip {
         strip.flush_strip(device, !keys_dirty).await?;
     }
@@ -655,14 +671,16 @@ async fn send_bgpic_raw(
     Ok(())
 }
 
-async fn clear_hw_background(device: &Device) -> Result<(), MirajazzError> {
-    let black_jpeg = tokio::task::block_in_place(|| -> Result<Vec<u8>, image::ImageError> {
-        let black = RgbImage::new(800, 480);
+async fn clear_hw_background(device: &Device, kind: &Kind) -> Result<(), MirajazzError> {
+    let canvas = layout::device_layout(kind).canvas;
+    let (w, h) = (canvas.width, canvas.height);
+    let black_jpeg = tokio::task::block_in_place(move || -> Result<Vec<u8>, image::ImageError> {
+        let black = RgbImage::new(u32::from(w), u32::from(h));
         let mut buf = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 60).encode_image(&black)?;
         Ok(buf)
     })?;
-    send_bgpic_raw(device, &black_jpeg, (0, 0, 800, 480), 0, true).await
+    send_bgpic_raw(device, &black_jpeg, (0, 0, w, h), 0, true).await
 }
 
 fn encode_slot_png(
@@ -928,5 +946,32 @@ mod tests {
             assert_eq!(frame.get_pixel(x, 0), expected);
             assert_eq!(frame.get_pixel(x + 199, 159), expected);
         }
+    }
+
+    #[test]
+    fn encode_slot_png_fits_with_transparent_padding_and_rotates_180() {
+        // 100x100 square with an opaque red marker in the top-left corner.
+        let mut src = RgbaImage::from_pixel(100, 100, Rgba([0, 0, 0, 0]));
+        for y in 0..20 {
+            for x in 0..20 {
+                src.put_pixel(x, y, Rgba([255, 0, 0, 200]));
+            }
+        }
+        let mut raw_png = Vec::new();
+        src.write_to(&mut Cursor::new(&mut raw_png), image::ImageFormat::Png)
+            .unwrap();
+
+        let encoded = encode_slot_png(&raw_png, (176, 112), true).unwrap();
+        let out = load_from_memory_with_format(&encoded, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(out.dimensions(), (176, 112));
+        // Left/right letterbox margins (32 px each side) must stay fully transparent.
+        assert_eq!(out.get_pixel(0, 56)[3], 0);
+        assert_eq!(out.get_pixel(175, 56)[3], 0);
+        // Top-left red marker must rotate 180 deg into the bottom-right quadrant of the centered square.
+        let rotated_px = out.get_pixel(176 - 32 - 5, 112 - 5);
+        assert_eq!(rotated_px[0], 255);
+        assert_eq!(rotated_px[3], 200);
     }
 }

@@ -103,14 +103,14 @@ impl ManagedDevice {
 
     pub async fn set_image(&self, event: SetImageEvent) -> Result<(), MirajazzError> {
         self.with_awake_device(async |device| {
-            handle_set_image(device, event, self.strip.as_ref()).await
+            handle_set_image(device, event, self.strip.as_ref(), &self.hw_bg_active).await
         })
         .await
     }
 
     pub async fn set_images(&self, event: SetImagesEvent) -> Result<(), MirajazzError> {
         self.with_awake_device(async |device| {
-            handle_set_images(device, event, self.strip.as_ref()).await
+            handle_set_images(device, event, self.strip.as_ref(), &self.hw_bg_active).await
         })
         .await
     }
