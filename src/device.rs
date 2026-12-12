@@ -16,7 +16,7 @@ use mirajazz::{
 };
 use openaction::{
     device_plugin,
-    global_events::{SetImageEvent, SetImagesEvent},
+    global_events::{BinaryImageFormat, SetImageEvent, SetImagesBinaryEvent, SetImagesEvent},
 };
 use tokio::time::{interval, timeout};
 use tokio_util::sync::CancellationToken;
@@ -391,6 +391,87 @@ pub async fn handle_set_images(
                 keys_dirty = true;
             }
             (None, None) => {
+                clear_display(device, strip).await?;
+                keys_dirty = false;
+                strip_dirty = false;
+            }
+            _ => {}
+        }
+    }
+
+    if strip_dirty && let Some(strip) = strip {
+        strip.flush_strip(device).await?;
+    }
+    if keys_dirty {
+        device.flush().await?;
+    }
+
+    Ok(())
+}
+
+/// Applies a binary-encoded (`ODBF` v1) full-frame batch without Base64 or JSON overhead.
+///
+/// For `Keypad` slots carrying `BinaryImageFormat::PreEncodedJpeg`, the raw pre-rotated JPEG
+/// bytes are written straight into `mirajazz::Device::write_image` with zero decode/rotate/re-encode.
+pub async fn handle_set_images_binary(
+    device: &Device,
+    evt: SetImagesBinaryEvent,
+    strip: Option<&StripCanvas>,
+) -> Result<(), MirajazzError> {
+    let kind = Kind::from_vid_pid(device.vid, device.pid).unwrap();
+    let mut keys_dirty = false;
+    let mut strip_dirty = false;
+
+    for item in evt.images {
+        let is_encoder = item.controller.as_deref() == Some("Encoder");
+        let encoder_strip = strip.filter(|_| is_encoder);
+
+        match (item.position, item.format) {
+            (Some(position), BinaryImageFormat::PreEncodedJpeg)
+                if !is_encoder && !item.data.is_empty() =>
+            {
+                let mapped = map_position(position, false)?;
+                device.write_image(mapped, &item.data).await?;
+                keys_dirty = true;
+            }
+            (Some(position), BinaryImageFormat::Jpeg | BinaryImageFormat::PreEncodedJpeg)
+                if !item.data.is_empty() =>
+            {
+                let dial = position;
+                let mapped = map_position(position, is_encoder)?;
+                let decoded = load_from_memory_with_format(&item.data, image::ImageFormat::Jpeg)?;
+                if let Some(strip) = encoder_strip {
+                    strip.stage_dial(dial, Some(decoded))?;
+                    strip_dirty = true;
+                    continue;
+                }
+                let format = if is_encoder {
+                    kind.touch_image_format()
+                } else {
+                    kind.image_format()
+                };
+                let prepared = if is_encoder {
+                    fit_into(decoded, format.size, FilterType::Nearest)
+                } else {
+                    decoded
+                };
+                device.set_button_image(mapped, format, prepared).await?;
+                keys_dirty = true;
+            }
+            (Some(position), BinaryImageFormat::Png) if !item.data.is_empty() => {
+                log::warn!("Ignoring unsupported PNG binary batch image for slot {position}");
+            }
+            (Some(position), _) => {
+                if let Some(strip) = encoder_strip {
+                    strip.stage_dial(position, None)?;
+                    strip_dirty = true;
+                    continue;
+                }
+                let mapped = map_position(position, is_encoder)?;
+                device.clear_button_image(mapped).await?;
+                keys_dirty = true;
+            }
+            (None, BinaryImageFormat::None) => {
                 clear_display(device, strip).await?;
                 keys_dirty = false;
                 strip_dirty = false;
