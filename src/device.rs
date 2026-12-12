@@ -10,7 +10,6 @@ use image::{
 use mirajazz::{
     device::Device,
     error::MirajazzError,
-    images::convert_image_with_format,
     state::DeviceStateUpdate,
     types::{ImageFormat, ImageMirroring, ImageMode, ImageRotation},
 };
@@ -400,7 +399,7 @@ pub async fn handle_set_images(
     }
 
     if strip_dirty && let Some(strip) = strip {
-        strip.flush_strip(device).await?;
+        strip.flush_strip(device, !keys_dirty).await?;
     }
     if keys_dirty {
         device.flush().await?;
@@ -481,7 +480,7 @@ pub async fn handle_set_images_binary(
     }
 
     if strip_dirty && let Some(strip) = strip {
-        strip.flush_strip(device).await?;
+        strip.flush_strip(device, !keys_dirty).await?;
     }
     if keys_dirty {
         device.flush().await?;
@@ -542,16 +541,21 @@ impl StripCanvas {
         Ok(self.snapshot())
     }
 
-    async fn flush_strip(&self, device: &Device) -> Result<(), MirajazzError> {
+    async fn flush_strip(&self, device: &Device, commit: bool) -> Result<(), MirajazzError> {
         let image = self.snapshot();
         match self.mode {
             FullStrip::ImageSlot(index) => {
                 device
                     .set_button_image(index, full_strip_format(self.mode.size()), image)
                     .await?;
-                device.flush().await
+                if commit {
+                    device.flush().await?;
+                }
+                Ok(())
             }
-            FullStrip::Bgpic | FullStrip::PanelBgpic(_) => send_strip_bgpic(device, image).await,
+            FullStrip::Bgpic | FullStrip::PanelBgpic(_) => {
+                send_strip_bgpic(device, image, commit).await
+            }
         }
     }
 
@@ -562,7 +566,7 @@ impl StripCanvas {
         image: Option<DynamicImage>,
     ) -> Result<(), MirajazzError> {
         self.stage_dial(dial, image)?;
-        self.flush_strip(device).await
+        self.flush_strip(device, true).await
     }
 }
 
@@ -577,14 +581,23 @@ async fn clear_display(device: &Device, strip: Option<&StripCanvas>) -> Result<(
     });
     device.clear_all_button_images().await?;
     if let Some(background) = background {
-        return send_strip_bgpic(device, background).await;
+        return send_strip_bgpic(device, background, true).await;
     }
     device.flush().await
 }
 
-async fn send_strip_bgpic(device: &Device, image: DynamicImage) -> Result<(), MirajazzError> {
+async fn send_strip_bgpic(
+    device: &Device,
+    image: DynamicImage,
+    commit: bool,
+) -> Result<(), MirajazzError> {
     let (width, height) = (image.width() as usize, image.height() as usize);
-    let jpeg = convert_image_with_format(full_strip_format((width, height)), image).await?;
+    let jpeg = tokio::task::block_in_place(move || -> Result<Vec<u8>, image::ImageError> {
+        let rotated = image.rotate180().into_rgb8();
+        let mut buf = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 90).encode_image(&rotated)?;
+        Ok(buf)
+    })?;
     let len = u32::try_from(jpeg.len()).map_err(|_| MirajazzError::BadData)?;
     let mut report = b"\0CRT\0\0BGPIC".to_vec();
     report.extend_from_slice(&len.to_be_bytes());
@@ -602,9 +615,12 @@ async fn send_strip_bgpic(device: &Device, image: DynamicImage) -> Result<(), Mi
         device.write_data(&report).await?;
     }
 
-    device
-        .write_extended_data(&mut b"\0CRT\0\0STP".to_vec())
-        .await
+    if commit {
+        device
+            .write_extended_data(&mut b"\0CRT\0\0STP".to_vec())
+            .await?;
+    }
+    Ok(())
 }
 
 /// Remove matching dark margins around the artwork while preserving its aspect ratio.
