@@ -23,6 +23,7 @@ mod actions;
 mod config;
 mod device;
 mod inputs;
+mod layout;
 mod led_config;
 mod led_control;
 mod managed_device;

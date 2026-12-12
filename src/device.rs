@@ -19,12 +19,9 @@ use tokio::time::{interval, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    DEVICES, config, inputs, led_control,
+    DEVICES, config, inputs, layout, led_control,
     managed_device::ManagedDevice,
-    mappings::{
-        COL_COUNT, CandidateDevice, DEVICE_TYPE, ENCODER_COUNT, FullStrip, KEY_COUNT, Kind,
-        ROW_COUNT,
-    },
+    mappings::{CandidateDevice, ENCODER_COUNT, FullStrip, KEY_COUNT, Kind},
 };
 
 fn full_strip_format(size: (usize, usize)) -> ImageFormat {
@@ -87,10 +84,7 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
                 log::error!("Device {} initialization failed: {err}", candidate.id);
                 return;
             }
-            if let Err(err) = device_plugin::register_device(
-                candidate.id.clone(), candidate.kind.human_name(),
-                ROW_COUNT as u8, COL_COUNT as u8, ENCODER_COUNT as u8, DEVICE_TYPE,
-            ).await {
+            if let Err(err) = layout::register_device(&candidate.id, &candidate.kind).await {
                 log::error!("Device {} registration failed: {err}", candidate.id);
                 return;
             }
