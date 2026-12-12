@@ -79,6 +79,7 @@ struct RegisterDeviceEvent<'a> {
 pub struct DeviceCapabilities {
     pub batch_images: bool,
     pub binary_batch: bool,
+    pub hardware_background_layer: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_rotation: Option<u16>,
 }
@@ -99,6 +100,7 @@ pub fn device_capabilities(kind: &Kind) -> DeviceCapabilities {
     DeviceCapabilities {
         batch_images: true,
         binary_batch: true,
+        hardware_background_layer: matches!(kind, Kind::N4Pro | Kind::N4ProE),
         key_rotation,
     }
 }
@@ -290,6 +292,7 @@ mod tests {
         let caps = device_capabilities(&Kind::N4ProE);
         assert!(caps.batch_images);
         assert!(caps.binary_batch);
+        assert!(caps.hardware_background_layer);
         assert_eq!(caps.key_rotation, Some(180));
     }
 }

@@ -1,11 +1,16 @@
 use std::{
-    sync::{Arc, Mutex},
+    io::Cursor,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use data_url::DataUrl;
 use image::{
-    DynamicImage, GenericImageView, RgbImage, imageops::FilterType, load_from_memory_with_format,
+    DynamicImage, GenericImageView, RgbImage, Rgba, RgbaImage, imageops::FilterType,
+    load_from_memory_with_format,
 };
 use mirajazz::{
     device::Device,
@@ -410,22 +415,49 @@ pub async fn handle_set_images(
 
 /// Applies a binary-encoded (`ODBF` v1) full-frame batch without Base64 or JSON overhead.
 ///
-/// For `Keypad` slots carrying `BinaryImageFormat::PreEncodedJpeg`, the raw pre-rotated JPEG
-/// bytes are written straight into `mirajazz::Device::write_image` with zero decode/rotate/re-encode.
+/// - For `Keypad` slots carrying `BinaryImageFormat::PreEncodedJpeg`, raw pre-rotated JPEG bytes
+///   are written straight into `mirajazz::Device::write_image` with zero decode/rotate/re-encode.
+/// - For full-canvas background frames (`position: None`, `BinaryImageFormat::PreEncodedJpeg`),
+///   pre-rotated 800x480 JPEG bytes are streamed straight to hardware `BGPIC` with zero re-encode.
+/// - For foreground overlays carrying `BinaryImageFormat::Png` (both `Keypad` and `Encoder`),
+///   transparent RGBA PNGs are fitted, rotated, and written directly to hardware `BAT` slots so
+///   the device composites them over the hardware background layer with full 8-bit alpha.
 pub async fn handle_set_images_binary(
     device: &Device,
     evt: SetImagesBinaryEvent,
     strip: Option<&StripCanvas>,
+    hw_bg_active: &AtomicBool,
 ) -> Result<(), MirajazzError> {
     let kind = Kind::from_vid_pid(device.vid, device.pid).unwrap();
     let mut keys_dirty = false;
     let mut strip_dirty = false;
+    let mut pending_bg_jpeg: Option<Vec<u8>> = None;
 
     for item in evt.images {
         let is_encoder = item.controller.as_deref() == Some("Encoder");
-        let encoder_strip = strip.filter(|_| is_encoder);
+        let encoder_strip = strip.filter(|_| is_encoder && !hw_bg_active.load(Ordering::Relaxed));
 
         match (item.position, item.format) {
+            (None, BinaryImageFormat::PreEncodedJpeg) if !item.data.is_empty() => {
+                hw_bg_active.store(true, Ordering::Relaxed);
+                pending_bg_jpeg = Some(item.data);
+            }
+            (Some(position), BinaryImageFormat::Png) if !item.data.is_empty() => {
+                hw_bg_active.store(true, Ordering::Relaxed);
+                let mapped = map_position(position, is_encoder)?;
+                let format = if is_encoder {
+                    kind.touch_image_format()
+                } else {
+                    kind.image_format()
+                };
+                let rotate_180 = matches!(format.rotation, ImageRotation::Rot180);
+                let raw_png = item.data;
+                let prepared_png = tokio::task::block_in_place(move || {
+                    encode_slot_png(&raw_png, format.size, rotate_180)
+                })?;
+                device.write_image(mapped, &prepared_png).await?;
+                keys_dirty = true;
+            }
             (Some(position), BinaryImageFormat::PreEncodedJpeg)
                 if !is_encoder && !item.data.is_empty() =>
             {
@@ -457,9 +489,6 @@ pub async fn handle_set_images_binary(
                 device.set_button_image(mapped, format, prepared).await?;
                 keys_dirty = true;
             }
-            (Some(position), BinaryImageFormat::Png) if !item.data.is_empty() => {
-                log::warn!("Ignoring unsupported PNG binary batch image for slot {position}");
-            }
             (Some(position), _) => {
                 if let Some(strip) = encoder_strip {
                     strip.stage_dial(position, None)?;
@@ -471,7 +500,13 @@ pub async fn handle_set_images_binary(
                 keys_dirty = true;
             }
             (None, BinaryImageFormat::None) => {
-                clear_display(device, strip).await?;
+                let was_hw_bg = hw_bg_active.swap(false, Ordering::Relaxed);
+                if was_hw_bg {
+                    clear_hw_background(device).await?;
+                } else {
+                    clear_display(device, strip).await?;
+                }
+                pending_bg_jpeg = None;
                 keys_dirty = false;
                 strip_dirty = false;
             }
@@ -479,7 +514,9 @@ pub async fn handle_set_images_binary(
         }
     }
 
-    if strip_dirty && let Some(strip) = strip {
+    if let Some(bg_jpeg) = pending_bg_jpeg {
+        send_bgpic_raw(device, &bg_jpeg, (0, 0, 800, 480), 0, !keys_dirty).await?;
+    } else if strip_dirty && let Some(strip) = strip {
         strip.flush_strip(device, !keys_dirty).await?;
     }
     if keys_dirty {
@@ -586,26 +623,21 @@ async fn clear_display(device: &Device, strip: Option<&StripCanvas>) -> Result<(
     device.flush().await
 }
 
-async fn send_strip_bgpic(
+async fn send_bgpic_raw(
     device: &Device,
-    image: DynamicImage,
+    jpeg: &[u8],
+    (x, y, width, height): (u16, u16, u16, u16),
+    fb_layer: u8,
     commit: bool,
 ) -> Result<(), MirajazzError> {
-    let (width, height) = (image.width() as usize, image.height() as usize);
-    let jpeg = tokio::task::block_in_place(move || -> Result<Vec<u8>, image::ImageError> {
-        let rotated = image.rotate180().into_rgb8();
-        let mut buf = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 90).encode_image(&rotated)?;
-        Ok(buf)
-    })?;
     let len = u32::try_from(jpeg.len()).map_err(|_| MirajazzError::BadData)?;
     let mut report = b"\0CRT\0\0BGPIC".to_vec();
     report.extend_from_slice(&len.to_be_bytes());
-    // BGPIC encodes x, y, width and height as big-endian u16s, then 0 and the layer.
-    for value in [0, 0, width as u16, height as u16] {
+    // BGPIC encodes x, y, width and height as big-endian u16s, then 0 and the framebuffer layer.
+    for value in [x, y, width, height] {
         report.extend_from_slice(&value.to_be_bytes());
     }
-    report.extend_from_slice(&[0, 0]);
+    report.extend_from_slice(&[0, fb_layer]);
     device.write_extended_data(&mut report).await?;
 
     // All supported devices use 1024-byte HID payloads after the report ID.
@@ -621,6 +653,73 @@ async fn send_strip_bgpic(
             .await?;
     }
     Ok(())
+}
+
+async fn clear_hw_background(device: &Device) -> Result<(), MirajazzError> {
+    let black_jpeg = tokio::task::block_in_place(|| -> Result<Vec<u8>, image::ImageError> {
+        let black = RgbImage::new(800, 480);
+        let mut buf = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 60).encode_image(&black)?;
+        Ok(buf)
+    })?;
+    send_bgpic_raw(device, &black_jpeg, (0, 0, 800, 480), 0, true).await
+}
+
+fn encode_slot_png(
+    png_bytes: &[u8],
+    target_size: (usize, usize),
+    rotate_180: bool,
+) -> Result<Vec<u8>, MirajazzError> {
+    let decoded = load_from_memory_with_format(png_bytes, image::ImageFormat::Png)?;
+    let fitted = fit_into_rgba_transparent(decoded.to_rgba8(), target_size, FilterType::Triangle);
+    let oriented = if rotate_180 {
+        image::imageops::rotate180(&fitted)
+    } else {
+        fitted
+    };
+    let mut buf = Vec::new();
+    oriented.write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)?;
+    Ok(buf)
+}
+
+/// Fit an RGBA foreground into `size` preserving aspect ratio with transparent padding.
+fn fit_into_rgba_transparent(
+    image: RgbaImage,
+    size: (usize, usize),
+    filter: FilterType,
+) -> RgbaImage {
+    let (ws, hs) = (size.0 as u32, size.1 as u32);
+    let (w, h) = image.dimensions();
+    if w == ws && h == hs {
+        return image;
+    }
+    let scale = (ws as f32 / w.max(1) as f32).min(hs as f32 / h.max(1) as f32);
+    let nw = ((w as f32 * scale).round() as u32).clamp(1, ws);
+    let nh = ((h as f32 * scale).round() as u32).clamp(1, hs);
+    let fitted = image::imageops::resize(&image, nw, nh, filter);
+    let mut canvas = RgbaImage::from_pixel(ws, hs, Rgba([0, 0, 0, 0]));
+    image::imageops::replace(
+        &mut canvas,
+        &fitted,
+        i64::from((ws - nw) / 2),
+        i64::from((hs - nh) / 2),
+    );
+    canvas
+}
+
+async fn send_strip_bgpic(
+    device: &Device,
+    image: DynamicImage,
+    commit: bool,
+) -> Result<(), MirajazzError> {
+    let (width, height) = (image.width() as u16, image.height() as u16);
+    let jpeg = tokio::task::block_in_place(move || -> Result<Vec<u8>, image::ImageError> {
+        let rotated = image.rotate180().into_rgb8();
+        let mut buf = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 90).encode_image(&rotated)?;
+        Ok(buf)
+    })?;
+    send_bgpic_raw(device, &jpeg, (0, 0, width, height), 0, commit).await
 }
 
 /// Remove matching dark margins around the artwork while preserving its aspect ratio.
