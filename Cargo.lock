@@ -696,8 +696,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "openaction"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "336948ccb035d932ca20347c83c549e8dc6ef64a66e6329b2707b9cb010cc133"
+source = "git+https://github.com/penguinwokrs/rust.git?branch=feat%2Fbatch-frame-transport#a8ca5a1546f2bf827d84e89e9f0e4a36fade2ba6"
 dependencies = [
  "async-trait",
  "dashmap",

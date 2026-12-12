@@ -75,6 +75,12 @@ struct RegisterDeviceEvent<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct DeviceCapabilities {
+    batch_images: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct RegisterDevicePayload<'a> {
     id: &'a str,
     name: &'a str,
@@ -86,6 +92,8 @@ struct RegisterDevicePayload<'a> {
     layout_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     layout: Option<DeviceLayout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capabilities: Option<DeviceCapabilities>,
 }
 
 /// Builds the physical 800x480 panel layout for N4 / AKP05-family devices.
@@ -182,6 +190,7 @@ pub async fn register_device(id: &str, kind: &Kind) -> OpenActionResult<()> {
             r#type: DEVICE_TYPE,
             layout_version: Some(DEVICE_LAYOUT_VERSION),
             layout: Some(device_layout(kind)),
+            capabilities: Some(DeviceCapabilities { batch_images: true }),
         },
     };
     openaction::send_arbitrary_json(event).await
