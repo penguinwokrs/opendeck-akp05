@@ -1,12 +1,12 @@
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use mirajazz::{device::Device, error::MirajazzError, state::DeviceStateReader};
-use openaction::global_events::{SetImageEvent, SetImagesEvent};
+use openaction::global_events::{SetImageEvent, SetImagesBinaryEvent, SetImagesEvent};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    device::{StripCanvas, handle_set_image, handle_set_images},
+    device::{StripCanvas, handle_set_image, handle_set_images, handle_set_images_binary},
     mappings::{VSD_N4_PRO_PID, VSDINSIDE_VID},
 };
 
@@ -22,6 +22,7 @@ pub struct ManagedDevice<D = Device> {
     power: Mutex<PowerState>,
     cancel: CancellationToken,
     strip: Option<StripCanvas>,
+    hw_bg_active: AtomicBool,
 }
 
 impl<D> ManagedDevice<D> {
@@ -31,6 +32,7 @@ impl<D> ManagedDevice<D> {
             power: Mutex::new(PowerState::Awake),
             cancel,
             strip,
+            hw_bg_active: AtomicBool::new(false),
         }
     }
 
@@ -101,14 +103,24 @@ impl ManagedDevice {
 
     pub async fn set_image(&self, event: SetImageEvent) -> Result<(), MirajazzError> {
         self.with_awake_device(async |device| {
-            handle_set_image(device, event, self.strip.as_ref()).await
+            handle_set_image(device, event, self.strip.as_ref(), &self.hw_bg_active).await
         })
         .await
     }
 
     pub async fn set_images(&self, event: SetImagesEvent) -> Result<(), MirajazzError> {
         self.with_awake_device(async |device| {
-            handle_set_images(device, event, self.strip.as_ref()).await
+            handle_set_images(device, event, self.strip.as_ref(), &self.hw_bg_active).await
+        })
+        .await
+    }
+
+    pub async fn set_images_binary(
+        &self,
+        event: SetImagesBinaryEvent,
+    ) -> Result<(), MirajazzError> {
+        self.with_awake_device(async |device| {
+            handle_set_images_binary(device, event, self.strip.as_ref(), &self.hw_bg_active).await
         })
         .await
     }

@@ -1,3 +1,4 @@
+use mirajazz::types::{ImageMirroring, ImageMode, ImageRotation};
 use openaction::OpenActionResult;
 use serde::Serialize;
 
@@ -73,10 +74,35 @@ struct RegisterDeviceEvent<'a> {
     payload: RegisterDevicePayload<'a>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-struct DeviceCapabilities {
-    batch_images: bool,
+pub struct DeviceCapabilities {
+    pub batch_images: bool,
+    pub binary_batch: bool,
+    pub hardware_background_layer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_rotation: Option<u16>,
+}
+
+pub fn device_capabilities(kind: &Kind) -> DeviceCapabilities {
+    let fmt = kind.image_format();
+    let key_rotation =
+        if matches!(fmt.mode, ImageMode::JPEG) && matches!(fmt.mirror, ImageMirroring::None) {
+            Some(match fmt.rotation {
+                ImageRotation::Rot0 => 0,
+                ImageRotation::Rot90 => 90,
+                ImageRotation::Rot180 => 180,
+                ImageRotation::Rot270 => 270,
+            })
+        } else {
+            None
+        };
+    DeviceCapabilities {
+        batch_images: true,
+        binary_batch: true,
+        hardware_background_layer: matches!(kind, Kind::N4Pro | Kind::N4ProE),
+        key_rotation,
+    }
 }
 
 #[derive(Serialize)]
@@ -190,7 +216,7 @@ pub async fn register_device(id: &str, kind: &Kind) -> OpenActionResult<()> {
             r#type: DEVICE_TYPE,
             layout_version: Some(DEVICE_LAYOUT_VERSION),
             layout: Some(device_layout(kind)),
-            capabilities: Some(DeviceCapabilities { batch_images: true }),
+            capabilities: Some(device_capabilities(kind)),
         },
     };
     openaction::send_arbitrary_json(event).await
@@ -259,5 +285,14 @@ mod tests {
                 assert_eq!((*pixel_width, *pixel_height), (Some(200), Some(160)));
             }
         }
+    }
+
+    #[test]
+    fn advertises_binary_batch_and_key_rotation_for_n4_pro_e() {
+        let caps = device_capabilities(&Kind::N4ProE);
+        assert!(caps.batch_images);
+        assert!(caps.binary_batch);
+        assert!(caps.hardware_background_layer);
+        assert_eq!(caps.key_rotation, Some(180));
     }
 }

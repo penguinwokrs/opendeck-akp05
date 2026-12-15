@@ -2,8 +2,8 @@ use managed_device::ManagedDevice;
 use openaction::{
     OpenActionResult, async_trait,
     global_events::{
-        SetBrightnessEvent, SetImageEvent, SetImagesEvent, SystemDidWakeUpEvent,
-        set_global_event_handler,
+        SetBrightnessEvent, SetImageEvent, SetImagesBinaryEvent, SetImagesEvent,
+        SystemDidWakeUpEvent, set_global_event_handler,
     },
 };
 use std::{
@@ -97,6 +97,33 @@ impl openaction::global_events::GlobalEventHandler for GlobalEventHandler {
             }
         } else {
             log::error!("Received batch event for unknown device: {}", event.device);
+        }
+
+        Ok(())
+    }
+
+    async fn device_plugin_set_images_binary(
+        &self,
+        event: SetImagesBinaryEvent,
+    ) -> OpenActionResult<()> {
+        log::debug!(
+            "Asked to set binary batch #{} of {} images",
+            event.frame_id,
+            event.images.len()
+        );
+
+        let id = event.device.clone();
+
+        let device = DEVICES.read().await.get(&event.device).cloned();
+        if let Some(device) = device {
+            if let Err(err) = device.set_images_binary(event).await {
+                device.handle_error(&id, err);
+            }
+        } else {
+            log::error!(
+                "Received binary batch event for unknown device: {}",
+                event.device
+            );
         }
 
         Ok(())
