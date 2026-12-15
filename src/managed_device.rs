@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use mirajazz::{device::Device, error::MirajazzError, state::DeviceStateReader};
-use openaction::global_events::SetImageEvent;
+use openaction::global_events::{SetImageEvent, SetImagesEvent};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    device::{StripCanvas, handle_set_image},
+    device::{StripCanvas, handle_set_image, handle_set_images},
     mappings::{VSD_N4_PRO_PID, VSDINSIDE_VID},
 };
 
@@ -102,6 +102,13 @@ impl ManagedDevice {
     pub async fn set_image(&self, event: SetImageEvent) -> Result<(), MirajazzError> {
         self.with_awake_device(async |device| {
             handle_set_image(device, event, self.strip.as_ref()).await
+        })
+        .await
+    }
+
+    pub async fn set_images(&self, event: SetImagesEvent) -> Result<(), MirajazzError> {
+        self.with_awake_device(async |device| {
+            handle_set_images(device, event, self.strip.as_ref()).await
         })
         .await
     }
